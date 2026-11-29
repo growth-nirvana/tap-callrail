@@ -127,3 +127,12 @@ meltano run tap-callrail target-jsonl
 
 See the [dev guide](https://sdk.meltano.com/en/latest/dev_guide.html) for more instructions on how to use the SDK to
 develop your own taps and targets.
+
+## Aria branch
+
+`aria` is the branch Aria's runner installs (tags `v*-aria.*`); Hotglue installs `v1.0.0` and is
+left alone. Streams: `accounts`, `companies`, `trackers` (full each run) and `calls`,
+`form_submissions` (from the bookmark less `lookback_days`, default 30, to `end_date`). Every
+child row carries `account_id` (the account's numeric id). `account_ids` limits the accounts.
+A failed request logs one `REQUEST FAILED {json}` line (tap, stream, status, account, window;
+never the key or the message).
