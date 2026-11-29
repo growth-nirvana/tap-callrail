@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import decimal
-import logging
+import json
 import re
 import sys
 import typing as t
-from datetime import datetime
-from importlib import resources
-from urllib.parse import parse_qs, urlparse
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlparse
 
-import requests
-from singer_sdk.authenticators import APIKeyAuthenticator
+from singer_sdk.exceptions import FatalAPIError, RetriableAPIError
 from singer_sdk.helpers.jsonpath import extract_jsonpath
-from singer_sdk.pagination import BaseAPIPaginator  # noqa: TC002
+from singer_sdk.pagination import BaseAPIPaginator
 from singer_sdk.streams import RESTStream
 
 if sys.version_info >= (3, 12):
@@ -27,297 +25,255 @@ if t.TYPE_CHECKING:
     from singer_sdk.helpers.types import Context
 
 
-# TODO: Delete this is if not using json files for schema definition
-SCHEMAS_DIR = resources.files(__package__) / "schemas"
+TAP_NAME = "tap-callrail"
+API_BASE = "https://api.callrail.com/v3"
+PER_PAGE = 250
+DEFAULT_LOOKBACK_DAYS = 30
+# CallRail keeps calls and form submissions for 25 months; asking for older ones is an error.
+RETENTION_DAYS = 25 * 30
+# What a REQUEST FAILED line may carry from the API's error body: a short code-like word, never
+# the message (which can repeat what was sent).
+_ERROR_CODE = re.compile(r"^[A-Za-z_][A-Za-z0-9_ ]{0,79}$")
+
+
+def parse_datetime(value: t.Any) -> datetime | None:
+    """A config or API date(-time) as an aware datetime (UTC when it has no zone)."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def request_failure(
+    response: requests.Response,
+    *,
+    stream: str,
+    account_id: str | None = None,
+    window: tuple[t.Any, t.Any] | None = None,
+) -> dict[str, t.Any]:
+    """The fields of one REQUEST FAILED line: which request failed and what the API returned.
+
+    Only fixed shapes: the tap, stream, account id, HTTP status, the window and a short error
+    code. Never the key, the URL's query or the error message.
+    """
+    out: dict[str, t.Any] = {"tap": TAP_NAME, "stream": stream, "status": response.status_code}
+    if account_id:
+        out["account_id"] = str(account_id)
+    if window and window[0]:
+        out["start_date"] = str(window[0])
+        if window[1]:
+            out["end_date"] = str(window[1])
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, str) and _ERROR_CODE.match(error) and len(error.split()) <= 4:
+        out["error"] = error
+    return out
 
 
 class CallRailOffsetPaginator(BaseAPIPaginator[int]):
-    """Offset paginator using CallRail metadata."""
+    """Offset pagination (page, total_pages) as CallRail's list endpoints return it."""
 
-    def __init__(
-        self,
-        payload_getter: t.Callable[[requests.Response], dict],
-        logger: logging.Logger | None = None,
-    ) -> None:
+    def __init__(self, payload_getter: t.Callable[[requests.Response], dict]) -> None:
         super().__init__(start_value=1)
         self._payload_getter = payload_getter
-        self._logger = logger
 
-    def _coerce_int(self, value: t.Any) -> int | None:
-        if isinstance(value, decimal.Decimal):
-            return int(value)
-        if isinstance(value, (int, float)):
-            return int(value)
-        if isinstance(value, str):
-            stripped = value.strip()
-            if stripped.lstrip("-").isdigit():
-                return int(stripped)
-        return None
-
-    def _coerce_bool(self, value: t.Any) -> bool | None:
+    @staticmethod
+    def _int(value: t.Any) -> int | None:
         if isinstance(value, bool):
-            return value
+            return None
         if isinstance(value, (int, float, decimal.Decimal)):
-            return bool(value)
-        if isinstance(value, str):
-            lowered = value.strip().lower()
-            if lowered in {"true", "t", "1"}:
-                return True
-            if lowered in {"false", "f", "0"}:
-                return False
+            return int(value)
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
         return None
-
-    def _extract_metadata(
-        self,
-        response: requests.Response,
-    ) -> tuple[int | None, int | None, int | None, int | None, bool | None]:
-        payload = self._payload_getter(response)
-        if not isinstance(payload, dict):
-            return None, None, None, None, None
-
-        page = self._coerce_int(payload.get("page"))
-        total_pages = self._coerce_int(payload.get("total_pages"))
-        per_page = self._coerce_int(payload.get("per_page"))
-        total_records = self._coerce_int(payload.get("total_records"))
-        has_next = self._coerce_bool(payload.get("has_next_page"))
-
-        return page, total_pages, per_page, total_records, has_next
-
-    @override
-    def has_more(self, response: requests.Response) -> bool:
-        page, total_pages, per_page, total_records, has_next = self._extract_metadata(
-            response,
-        )
-
-        if has_next is not None:
-            return has_next
-
-        if total_pages is not None and page is not None:
-            return page < total_pages
-
-        if per_page and total_records is not None:
-            expected_total = self._coerce_int(self.current_value) or 0
-            return expected_total * per_page < total_records
-
-        next_page = self._payload_getter(response).get("next_page")
-        return bool(next_page)
 
     @override
     def get_next(self, response: requests.Response) -> int | None:
-        page, total_pages, _per_page, _total_records, has_next = self._extract_metadata(
-            response,
-        )
-
-        if has_next is False:
+        payload = self._payload_getter(response)
+        if not isinstance(payload, dict):
             return None
+        page = self._int(payload.get("page")) or self.current_value
+        total_pages = self._int(payload.get("total_pages"))
+        if total_pages is None or page >= total_pages:
+            return None
+        return page + 1
 
-        if page is not None:
-            return page + 1
 
-        if total_pages is not None and self.current_value < total_pages:
-            return self.current_value + 1
+class CallRailRelativePaginator(BaseAPIPaginator[t.Optional[str]]):
+    """Relative pagination (calls): follow next_page while has_next_page."""
 
-        next_page = self._payload_getter(response).get("next_page")
-        if isinstance(next_page, (int, float, decimal.Decimal)):
-            return int(next_page)
-        if isinstance(next_page, str):
-            parsed = urlparse(next_page)
-            query_params = parse_qs(parsed.query)
-            if "page" in query_params:
-                coerced = self._coerce_int(query_params["page"][0])
-                if coerced is not None:
-                    return coerced
-        return None
+    def __init__(self, payload_getter: t.Callable[[requests.Response], dict]) -> None:
+        super().__init__(start_value=None)
+        self._payload_getter = payload_getter
+
+    @override
+    def get_next(self, response: requests.Response) -> str | None:
+        payload = self._payload_getter(response)
+        if not isinstance(payload, dict) or not payload.get("has_next_page"):
+            return None
+        next_page = payload.get("next_page")
+        return next_page if isinstance(next_page, str) and next_page else None
 
 
 class CallRailStream(RESTStream):
     """CallRail stream class."""
 
-    # Update this value if necessary or override `parse_response`.
+    url_base = API_BASE
     records_jsonpath = "$[*]"
+    # 429s: CallRail limits each account to 1,000 requests an hour; wait them out for a while.
+    backoff_max_tries = 8
 
-    # Update this value if necessary or override `get_new_paginator`.
-    next_page_token_jsonpath = "$.next_page"  # noqa: S105
+    @override
+    def backoff_wait_generator(self) -> t.Generator[float, None, None]:
+        def waits() -> t.Generator[float, None, None]:
+            wait = 5.0
+            while True:
+                yield min(wait, 300.0)
+                wait *= 2
+
+        return waits()
 
     @override
     @property
-    def url_base(self) -> str:
-        """Return the API URL root, configurable via tap settings."""
-        return "https://api.callrail.com/v3"
-
-    @override
-    @property
-    def authenticator(self) -> APIKeyAuthenticator:
-        """Return a new authenticator object.
-
-        Returns:
-            An authenticator instance.
-        """
-        return APIKeyAuthenticator(
-            key="AUTHORIZATION",
-            value=f'Token token="{self.config.get("api_key", "")}"',
-            location="header",
-        )
-
-    @property
-    @override
     def http_headers(self) -> dict:
-        """Return the http headers needed.
-
-        Returns:
-            A dictionary of HTTP headers.
-        """
-        headers = {}
-        headers["REQUEST-FROM"] = "meltano_tap_callrail"
+        headers = {
+            "Authorization": f'Token token="{self.config.get("api_key", "")}"',
+            "Request-From": TAP_NAME,
+        }
+        user_agent = self.config.get("user_agent")
+        if user_agent:
+            headers["User-Agent"] = str(user_agent)
         return headers
 
     @override
     def get_new_paginator(self) -> BaseAPIPaginator | None:
-        """Create a paginator that understands CallRail's offset metadata."""
-        return CallRailOffsetPaginator(
-            payload_getter=self._get_response_payload,
-            logger=self.logger,
-        )
+        return CallRailOffsetPaginator(payload_getter=self._payload)
 
     @override
-    def get_url_params(
-        self,
-        context: Context | None,
-        next_page_token: t.Any | None,
-    ) -> dict[str, t.Any]:
-        """Return a dictionary of values to be used in URL parameterization.
-
-        Args:
-            context: The stream context.
-            next_page_token: The next page index or value.
-
-        Returns:
-            A dictionary of URL query parameters.
-        """
-        params: dict = {}
+    def get_url_params(self, context: Context | None, next_page_token: t.Any | None) -> dict[str, t.Any]:
+        params: dict[str, t.Any] = {"per_page": PER_PAGE}
         if next_page_token:
             params["page"] = next_page_token
-        if self.replication_key:
-            params["sort"] = self.replication_key
-            params["order"] = "asc"
         return params
 
-    @override
-    def prepare_request_payload(
-        self,
-        context: Context | None,
-        next_page_token: t.Any | None,
-    ) -> dict | None:
-        """Prepare the data payload for the REST API request.
-
-        By default, no payload will be sent (return None).
-
-        Args:
-            context: The stream context.
-            next_page_token: The next page index or value.
-
-        Returns:
-            A dictionary with the JSON body for a POST requests.
-        """
-        # TODO: Delete this method if no payload is required. (Most REST APIs.)
-        return None
-
-    def _get_response_payload(self, response: requests.Response) -> dict:
-        """Decode and cache the response payload with decimal precision."""
+    @staticmethod
+    def _payload(response: requests.Response) -> dict:
+        """The response's JSON, decoded once (numbers kept exact)."""
         cached = getattr(response, "_callrail_payload", None)
         if cached is None:
             cached = response.json(parse_float=decimal.Decimal)
-            setattr(response, "_callrail_payload", cached)
+            response._callrail_payload = cached  # type: ignore[attr-defined]  # noqa: SLF001
         return cached
 
     @override
     def parse_response(self, response: requests.Response) -> t.Iterable[dict]:
-        """Parse the response and return an iterator of result records.
-
-        Args:
-            response: The HTTP ``requests.Response`` object.
-
-        Yields:
-            Each record from the source.
-        """
-        payload = self._get_response_payload(response)
-        records = list(
-            extract_jsonpath(
-                self.records_jsonpath,
-                input=payload,
-            ),
-        )
-
-        record_count = len(records)
-        request_url = response.request.url if response.request else ""
-        page_value: str | None = None
-        account_id: str | None = None
-
-        if request_url:
-            parsed_url = urlparse(request_url)
-            page_value = parse_qs(parsed_url.query).get("page", [None])[0]
-            account_match = re.search(r"/a/(\d+)/", parsed_url.path)
-            if account_match:
-                account_id = account_match.group(1)
-
-        start_times: list[datetime] = []
-        for record in records:
-            if isinstance(record, dict):
-                start_time = record.get("start_time")
-                if isinstance(start_time, str):
-                    try:
-                        start_times.append(
-                            datetime.fromisoformat(start_time.replace("Z", "+00:00")),
-                        )
-                    except ValueError:
-                        continue
-
-        min_start = min(start_times).isoformat() if start_times else None
-        max_start = max(start_times).isoformat() if start_times else None
-
-        page = payload.get("page")
-        per_page = payload.get("per_page")
-        total_pages = payload.get("total_pages")
-        total_records = payload.get("total_records")
-        has_next_page = payload.get("has_next_page")
-
-        self.logger.info(
-            "Received %s records for stream=%s account_id=%s page=%s "
-            "start_time_range=%s..%s status=%s per_page=%s total_pages=%s total_records=%s has_next_page=%s",
-            record_count,
-            self.name,
-            account_id,
-            page_value or page,
-            min_start,
-            max_start,
-            response.status_code,
-            per_page,
-            total_pages,
-            total_records,
-            has_next_page,
-        )
-
-        for record in records:
-            yield record
+        yield from extract_jsonpath(self.records_jsonpath, input=self._payload(response))
 
     @override
-    def post_process(
-        self,
-        row: dict,
-        context: Context | None = None,
-    ) -> dict | None:
-        """As needed, append or transform raw data to match expected structure.
+    def validate_response(self, response: requests.Response) -> None:
+        """Raise for a failed response, after logging one REQUEST FAILED line about it."""
+        try:
+            super().validate_response(response)
+        except (FatalAPIError, RetriableAPIError):
+            context = getattr(self, "_current_context", None) or {}
+            detail = request_failure(
+                response,
+                stream=self.name,
+                account_id=context.get("account_id") if isinstance(context, dict) else None,
+                window=getattr(self, "_window", None),
+            )
+            # One line, no traceback: the runner reads the last REQUEST FAILED line.
+            self.logger.error("REQUEST FAILED %s", json.dumps(detail, sort_keys=True))  # noqa: TRY400
+            raise
 
-        Note: As of SDK v0.47.0, this method is automatically executed for all stream types.
-        You should not need to call this method directly in custom `get_records` implementations.
+    @override
+    def get_records(self, context: Context | None) -> t.Iterable[dict[str, t.Any]]:
+        self._current_context = context
+        yield from super().get_records(context)
 
-        Args:
-            row: An individual record from the stream.
-            context: The stream context.
-
-        Returns:
-            The updated record dictionary, or ``None`` to skip the record.
-        """
-        # TODO: Delete this method if not needed.
+    @override
+    def post_process(self, row: dict, context: Context | None = None) -> dict | None:
+        """Every child row carries the account it came from (CallRail's numeric id, as text)."""
+        if context and context.get("account_id") is not None:
+            row["account_id"] = str(context["account_id"])
         return row
 
+
+class CallRailIncrementalStream(CallRailStream):
+    """A child stream of dated records (calls, form submissions), pulled from the bookmark less
+    lookback_days (later edits: tags, lead status, value, notes) to end_date."""
+
+    replication_key: str = ""
+
+    def window(self, context: Context | None) -> tuple[datetime, datetime | None]:
+        """The (start, end) asked for: config start_date, or the bookmark less the lookback,
+        never older than CallRail keeps; end_date when set."""
+        now = datetime.now(timezone.utc)
+        start = parse_datetime(self.config.get("start_date")) or (now - timedelta(days=DEFAULT_LOOKBACK_DAYS))
+        # During a sync the SDK has the partition's starting value; otherwise the saved bookmark.
+        bookmark = self.get_starting_replication_key_value(context) or self.get_context_state(context).get(
+            "replication_key_value"
+        )
+        bookmarked = parse_datetime(bookmark) if bookmark else None
+        lookback = self.config.get("lookback_days")
+        lookback = DEFAULT_LOOKBACK_DAYS if lookback is None else int(lookback)
+        if bookmarked is not None:
+            start = max(start, bookmarked - timedelta(days=lookback))
+        start = max(start, now - timedelta(days=RETENTION_DAYS))
+        end = parse_datetime(self.config.get("end_date"))
+        return start.replace(microsecond=0), end
+
+    def window_params(self, context: Context | None, *, first_page: bool = True) -> dict[str, t.Any]:
+        """start_date/end_date for the partition, worked out on its first page and kept for the
+        rest, so every page of one account asks for the same window."""
+        if first_page or getattr(self, "_window", None) is None:
+            start, end = self.window(context)
+            self._window = (start.isoformat(), end.isoformat() if end else None)
+        start_iso, end_iso = self._window
+        params = {"start_date": start_iso}
+        if end_iso is not None:
+            params["end_date"] = end_iso
+        return params
+
+
+def coerce_money(value: t.Any) -> float | None:
+    """A call's or form's value as a number: CallRail documents an integer, takes "$1.00"."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, decimal.Decimal)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.strip().replace("$", "").replace(",", "")
+        try:
+            return float(cleaned) if cleaned else None
+        except ValueError:
+            return None
+    return None
+
+
+def text_or_json(value: t.Any) -> str | None:
+    """A field CallRail documents as text in one place and a list in another (call_summary)."""
+    if value is None or isinstance(value, str):
+        return value
+    return json.dumps(value, default=str, sort_keys=True)
+
+
+def tag_objects(value: t.Any) -> list[dict] | None:
+    """Tags as objects ({"name", ...}): calls send objects; a bare name becomes {"name": name}."""
+    if not isinstance(value, list):
+        return None if value is None else [{"name": str(value)}]
+    return [tag if isinstance(tag, dict) else {"name": str(tag)} for tag in value]
+
+
+def params_from_url(url: str) -> dict[str, t.Any]:
+    """A next_page URL's query, as request params (relative pagination keeps its own)."""
+    return dict(parse_qsl(urlparse(url).query, keep_blank_values=True))
