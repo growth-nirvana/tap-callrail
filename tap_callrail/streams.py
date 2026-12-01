@@ -16,6 +16,7 @@ from tap_callrail.client import (
     CallRailRelativePaginator,
     CallRailStream,
     coerce_money,
+    local_day,
     params_from_url,
     tag_objects,
     text_or_json,
@@ -187,6 +188,7 @@ class CallsStream(CallRailIncrementalStream):
         row["value"] = coerce_money(row.get("value"))
         row["tags"] = tag_objects(row.get("tags"))
         row["call_summary"] = text_or_json(row.get("call_summary"))
+        row["date"] = local_day(row.get("start_time"))
         return row
 
     schema = th.PropertiesList(
@@ -205,6 +207,7 @@ class CallsStream(CallRailIncrementalStream):
         th.Property("recording_duration", th.StringType, description="The recording's length in seconds"),
         th.Property("recording_player", th.StringType, description="The recording player's URL"),
         th.Property("start_time", th.DateTimeType, description="When the call started"),
+        th.Property("date", th.DateType, description="The call's day in the company's time zone (start_time's date as CallRail sends it)"),
         th.Property("tracking_phone_number", th.StringType, description="The tracking number called"),
         th.Property("voicemail", th.BooleanType, description="The call went to voicemail"),
         th.Property("agent_email", th.StringType, description="Who answered"),
@@ -295,6 +298,7 @@ class FormSubmissionsStream(CallRailIncrementalStream):
         row = super().post_process(row, context) or row
         row["value"] = coerce_money(row.get("value"))
         row["tags"] = tag_objects(row.get("tags"))
+        row["date"] = local_day(row.get("submitted_at"))
         return row
 
     schema = th.PropertiesList(
@@ -310,6 +314,7 @@ class FormSubmissionsStream(CallRailIncrementalStream):
         th.Property("referrer", th.StringType, description="The referrer"),
         th.Property("referring_url", th.StringType, description="The referring URL"),
         th.Property("submitted_at", th.DateTimeType, description="When the form was submitted"),
+        th.Property("date", th.DateType, description="The submission's day in the company's time zone (submitted_at's date as CallRail sends it)"),
         th.Property("first_form", th.BooleanType, description="The person's first form"),
         th.Property("customer_phone_number", th.StringType, description="The phone number submitted"),
         th.Property("customer_name", th.StringType, description="The name submitted"),
