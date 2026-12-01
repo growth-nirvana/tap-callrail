@@ -7,7 +7,7 @@ import json
 import re
 import sys
 import typing as t
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlparse
 
 from singer_sdk.exceptions import FatalAPIError, RetriableAPIError
@@ -243,6 +243,19 @@ class CallRailIncrementalStream(CallRailStream):
         if end_iso is not None:
             params["end_date"] = end_iso
         return params
+
+
+def local_day(value: t.Any) -> str | None:
+    """The day of a CallRail time as CallRail sends it: the wall date in the company's time zone
+    (start_time 2025-10-05T20:24:02-04:00 is Oct 5, not Oct 6 as in UTC). CallRail's own reports
+    and its start_date/end_date filters count days this way. None when it is not a date-time."""
+    text = str(value or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return None
 
 
 def coerce_money(value: t.Any) -> float | None:

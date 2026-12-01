@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests_mock
 
-from tap_callrail.client import RETENTION_DAYS, coerce_money, request_failure
+from tap_callrail.client import RETENTION_DAYS, coerce_money, local_day, request_failure
 from tap_callrail.tap import TapCallRail
 
 API = "https://api.callrail.com/v3"
@@ -89,6 +89,9 @@ def test_sync_reads_every_stream_per_account():
     assert json.loads(calls[1]["call_summary"]) == ["a", "b"]
     forms = _records(messages, "form_submissions")
     assert [f["id"] for f in forms] == ["FRM1", "FRM2"] and forms[0]["value"] == 3.0
+    # Each row's day as CallRail counts it: the company's wall date, not the UTC one.
+    assert [c["date"] for c in calls] == ["2026-11-20", "2026-11-21"]
+    assert forms[0]["date"] == "2026-11-20"
 
     # Nothing for account 222; the key goes in the header, never the URL.
     assert not any("/a/222/" in r.url for r in history)
@@ -156,6 +159,20 @@ def test_request_failure_keeps_short_codes_only():
         "error": "rate_limited",
     }
     assert "error" not in request_failure(Response({"error": "a long message that could repeat what was sent to it"}), stream="calls")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2025-10-05T20:24:02.501-04:00", "2025-10-05"),  # Oct 6 in UTC
+        ("2026-11-30T19:03:46.186-06:00", "2026-11-30"),
+        ("2026-11-20T10:00:00Z", "2026-11-20"),
+        (None, None),
+        ("soon", None),
+    ],
+)
+def test_local_day_is_the_wall_date_callrail_sends(value, expected):
+    assert local_day(value) == expected
 
 
 @pytest.mark.parametrize(("value", "expected"), [("$1,200.50", 1200.5), (7, 7.0), ("", None), (None, None), ("n/a", None), (True, None)])
