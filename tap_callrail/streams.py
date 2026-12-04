@@ -189,7 +189,7 @@ class CallsStream(CallRailIncrementalStream):
         row["tags"] = tag_objects(row.get("tags"))
         row["call_summary"] = text_or_json(row.get("call_summary"))
         row["date"] = local_day(row.get("start_time"))
-        return row
+        return row if self.in_days(row) else None
 
     schema = th.PropertiesList(
         th.Property("id", th.StringType, description="The call's id"),
@@ -299,7 +299,7 @@ class FormSubmissionsStream(CallRailIncrementalStream):
         row["value"] = coerce_money(row.get("value"))
         row["tags"] = tag_objects(row.get("tags"))
         row["date"] = local_day(row.get("submitted_at"))
-        return row
+        return row if self.in_days(row) else None
 
     schema = th.PropertiesList(
         th.Property("id", th.StringType, description="The form submission's id"),
