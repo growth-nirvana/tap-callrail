@@ -98,7 +98,7 @@ def test_sync_reads_every_stream_per_account():
     assert all(r.headers["Authorization"] == f'Token token="{KEY}"' and KEY not in r.url for r in history)
     call_requests = [r for r in history if "/calls.json" in r.url]
     first, second = (parse_qs(urlparse(r.url).query) for r in call_requests)
-    assert first["relative_pagination"] == ["true"] and first["start_date"][0].startswith("2026-11-01T00:00:00")
+    assert first["relative_pagination"] == ["true"] and first["start_date"][0].startswith("2026-10-31T00:00:00")
     assert "fields" in first and second["offset"] == ["1"]  # the next_page URL as given
     form_pages = [parse_qs(urlparse(r.url).query).get("page") for r in history if "/form_submissions.json" in r.url]
     assert form_pages == [["1"], ["2"]]
@@ -125,6 +125,32 @@ def test_window_is_bookmark_less_lookback_and_within_retention():
     start, end = tap.streams["calls"].window({"account_id": 111})
     assert start == datetime(2026, 11, 10, tzinfo=timezone.utc)
     assert end == datetime(2026, 11, 25, tzinfo=timezone.utc)
+
+
+def test_every_delivered_day_is_whole_in_the_companys_time_zone():
+    """The loader replaces each account's rows from the first `date` to the last, so a pass must
+    deliver whole days: it asks from a day early to two days late and keeps only its own days."""
+    with requests_mock.Mocker() as m:
+        _mock_api(m)
+        m.get(
+            f"{API}/a/111/calls.json",
+            json={
+                "has_next_page": False,
+                "calls": [
+                    {"id": "EARLY", "start_time": "2026-11-19T21:00:00-05:00"},  # Nov 20 in UTC, Nov 19 there
+                    {"id": "FIRST", "start_time": "2026-11-20T00:30:00-05:00"},  # before the 07:20 UTC start
+                    {"id": "LAST", "start_time": "2026-11-21T22:00:00-05:00"},  # Nov 22 in UTC
+                    {"id": "LATE", "start_time": "2026-11-22T09:00:00-05:00"},
+                ],
+            },
+        )
+        config = {"api_key": KEY, "start_date": "2026-11-20T07:20:00Z", "end_date": "2026-11-21", "account_ids": ["111"]}
+        messages = _run(config)
+        call_requests = [parse_qs(urlparse(r.url).query) for r in m.request_history if "/calls.json" in r.url]
+
+    assert [c["id"] for c in _records(messages, "calls")] == ["FIRST", "LAST"]
+    assert call_requests[0]["start_date"][0].startswith("2026-11-19T00:00:00")
+    assert call_requests[0]["end_date"][0].startswith("2026-11-23T00:00:00")
 
 
 def test_refused_key_logs_one_request_failed_line_without_the_key(caplog):

@@ -232,17 +232,44 @@ class CallRailIncrementalStream(CallRailStream):
         end = parse_datetime(self.config.get("end_date"))
         return start.replace(microsecond=0), end
 
+    def days(self, context: Context | None) -> tuple[str, str | None]:
+        """The whole days (wall dates, as `date` counts them) this pass delivers: the window's first
+        day through end_date's day (inclusive), or through now. The loader replaces each account's
+        rows from the first `date` it gets to the last, so the first and last day must be whole."""
+        start, end = self.window(context)
+        return start.date().isoformat(), end.date().isoformat() if end else None
+
     def window_params(self, context: Context | None, *, first_page: bool = True) -> dict[str, t.Any]:
         """start_date/end_date for the partition, worked out on its first page and kept for the
-        rest, so every page of one account asks for the same window."""
+        rest, so every page of one account asks for the same window.
+
+        CallRail reads a start/end moment, while a company's day starts at its own midnight
+        (UTC-12 to UTC+14). So the request starts a day before the first day and ends two days
+        after the last, and in_days() drops what falls outside: every delivered day is whole."""
         if first_page or getattr(self, "_window", None) is None:
-            start, end = self.window(context)
-            self._window = (start.isoformat(), end.isoformat() if end else None)
+            first_day, last_day = self.days(context)
+            self._days = (first_day, last_day)
+            request_start = utc_midnight(date.fromisoformat(first_day) - timedelta(days=1))
+            request_end = utc_midnight(date.fromisoformat(last_day) + timedelta(days=2)) if last_day else None
+            self._window = (request_start.isoformat(), request_end.isoformat() if request_end else None)
         start_iso, end_iso = self._window
         params = {"start_date": start_iso}
         if end_iso is not None:
             params["end_date"] = end_iso
         return params
+
+    def in_days(self, row: dict) -> bool:
+        """The row's `date` is one of the days this pass delivers (see window_params)."""
+        first_day, last_day = getattr(self, "_days", (None, None))
+        day = row.get("date")
+        if not day or first_day is None:
+            return True
+        return day >= first_day and (last_day is None or day <= last_day)
+
+
+def utc_midnight(day: date) -> datetime:
+    """The day's first moment in UTC."""
+    return datetime.combine(day, datetime.min.time(), timezone.utc)
 
 
 def local_day(value: t.Any) -> str | None:
